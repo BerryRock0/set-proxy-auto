@@ -13,33 +13,40 @@ let proxies = [];
 let activeId = null;
 let proxyOn = false;
 let autoChange = false;
-let autoChangeTimeout = 30000;
-let pingTimeout = 10000;
+let autoChangeTimeout = 0;
+let pingTimeout = 0;
 // Hosts that must never go through a proxy.
 let bypass = [];
 // In-memory only: survives popup closes, disappears with Firefox/background shutdown.
 let pingResults = {};
-// AutoChange watchdog: periodically probes the active proxy while AutoChange
-// is on and the proxy is on (proxy.onError alone is not reliable for real proxy
-// failures in Firefox, so we drive the check from state changes + a timer).
-let autoSwitchTimer = null;
-const AUTOSWITCH_INTERVAL_MS = 10000;
+// Cached active proxy. The proxy.onRequest listener runs for every browser
+// request, so it must not scan the whole proxy list each time.
+let activeProxyCache = null;
+// AutoChange is event-driven (proxy errors and state changes trigger a check).
+// This guard keeps error bursts from starting overlapping probe sequences.
+let autoSwitchRunning = false;
 
-browser.storage.local.get(["proxies", "activeId", "proxyOn", "autoChange", "autoChangeTimeout", "pingTimeout", "bypass"])
-  .then((res) => {
+browser.storage.local.get(["proxies", "activeId", "proxyOn", "autoChange", "autoChangeTimeout", "pingTimeout", "bypass"]).then((res) =>
+  {
     proxies = res.proxies || [];
     activeId = res.activeId || null;
     proxyOn = !!res.proxyOn;
     autoChange = !!res.autoChange;
-    autoChangeTimeout = Number(res.autoChangeTimeout) || 30000;
-    pingTimeout = Number(res.pingTimeout) || 10000;
+    autoChangeTimeout = Number(res.autoChangeTimeout) || 0;
+    pingTimeout = Number(res.pingTimeout) || 0;
     bypass = Array.isArray(res.bypass) ? res.bypass.map(String) : [];
+    refreshActiveProxy();
     updateIcon();
-    scheduleAutoSwitch();
   });
+
+function refreshActiveProxy()
+{
+  activeProxyCache = proxies.find((p) => p.id === activeId) || null;
+}
 
 function saveState()
 {
+  refreshActiveProxy();
   return browser.storage.local.set({proxies, activeId, proxyOn, autoChange, autoChangeTimeout, pingTimeout, bypass});
 }
 
@@ -60,14 +67,15 @@ function updateIcon()
 
 function activeProxy()
 {
-  return proxies.find((p) => p.id === activeId) || null;
+  return activeProxyCache;
 }
 
 // Hosts from the bypass list never go through a proxy (exact or subdomain).
 function isBypassed(hostname)
 {
   const host = String(hostname || "").toLowerCase();
-  if (!host) return false;
+  if (!host)
+	return false;
   return bypass.some((b) => host === b || host.endsWith("." + b));
 }
 
@@ -92,18 +100,14 @@ function normalizeCfg(cfg)
 
   if (!cfg || typeof cfg !== "object")
     return { error: "invalid proxy" };
-
   if (type !== "socks" && type !== "http" && type !== "https")
     return { error: "non socks4|socks5|http|https type"};
-
   if (!host)
     return { error: "host required" };
   if (/[\s/\\]/.test(host))
     return {error: "invalid host"};
-
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     return {error: "port must be 1-65535"};
-
   return {cfg: {type, host, port, country: cfg.country ? String(cfg.country) : null, },
   };
 }
@@ -114,7 +118,6 @@ function toProxyInfo(cfg)
   const info = {type: cfg.type, host: cfg.host, port: Number(cfg.port)};
   if (cfg.type === "socks")
     info.proxyDNS = true;
-
   return info;
 }
 
@@ -125,35 +128,57 @@ const pendingTests = new Map();
 
 browser.proxy.onRequest.addListener(
   (requestInfo) => {
+    // This listener fires for every browser request, so avoid URL parsing
+    // unless it is actually needed: only for probe URLs while tests are in
+    // flight, or when a non-empty bypass list matters (i.e. the proxy is on).
+    let url = null;
+    let urlParsed = false;
+
     // Ad-hoc __proxytest requests take priority and are never subject to the
     // bypass list — bypassing here would turn a probe into a direct connection
-    // and produce a false positive.
-    // Only parse the URL while tests are pending — this listener fires on
-    // every browser request, so a new URL() per call is wasteful.
-    if (pendingTests.size)
+    // and produce a false positive. A cheap substring check avoids parsing
+    // every unrelated request while a scan is running.
+    if (pendingTests.size && requestInfo.url.indexOf("__proxytest=") !== -1)
     {
+      urlParsed = true;
       try
       {
-        const testId = new URL(requestInfo.url).searchParams.get("__proxytest");
-        if (testId && pendingTests.has(testId))
-          return toProxyInfo(pendingTests.get(testId));
+        url = new URL(requestInfo.url);
       }
       catch (e)
       {}
+      if (url)
+      {
+        const testId = url.searchParams.get("__proxytest");
+        if (testId && pendingTests.has(testId))
+          return toProxyInfo(pendingTests.get(testId));
+      }
     }
-
-    // Bypass list wins: these hosts never go through a proxy.
-    let hostname = null;
-    try { hostname = new URL(requestInfo.url).hostname; } catch (e) {}
-    if (hostname && isBypassed(hostname)) return {type: "direct"};
 
     if (!proxyOn)
       return {type: "direct"};
 
+    // Bypass list wins: these hosts never go through a proxy.
+    if (bypass.length)
+    {
+      if (!urlParsed)
+      {
+        urlParsed = true;
+        try
+        {
+          url = new URL(requestInfo.url);
+        }
+        catch (e)
+        {}
+      }
+      const hostname = url && url.hostname;
+      if (hostname && isBypassed(hostname))
+        return {type: "direct"};
+    }
+
     const cfg = activeProxy();
     if (!cfg)
       return {type: "direct"};
-
     return toProxyInfo(cfg);
   },
   { urls: ["<all_urls>"] }
@@ -164,38 +189,38 @@ browser.proxy.onError.addListener((err) => {
   maybeAutoSwitch();
 });
 
-// (Re)start the AutoChange watchdog while it is armed.
-function scheduleAutoSwitch()
-{
-  if (autoSwitchTimer) clearInterval(autoSwitchTimer);
-  autoSwitchTimer = null;
-  if (autoChange && proxyOn)
-    autoSwitchTimer = setInterval(() => maybeAutoSwitch(), AUTOSWITCH_INTERVAL_MS);
-}
-
 // AutoChange: when the active proxy fails, switch to another working one.
 async function maybeAutoSwitch()
 {
+  if (autoSwitchRunning) return;
   if (!autoChange || !proxyOn) return;
   const active = activeProxy();
   if (!active) return;
 
-  const result = await probeProxy(active);
-  pingResults[active.id] = result;
-  if (result.ok) return;
-
-  for (const chosen of proxies)
+  autoSwitchRunning = true;
+  try
   {
-    if (chosen.id === active.id) continue;
-    const r = await probeProxy(chosen);
-    if (r.ok)
+    const result = await probeProxy(active);
+    pingResults[active.id] = result;
+    if (result.ok) return;
+
+    for (const chosen of proxies)
     {
-      pingResults[chosen.id] = r;
-      activeId = chosen.id;
-      await saveState();
-      updateIcon();
-      return;
+      if (chosen.id === active.id) continue;
+      const r = await probeProxy(chosen);
+      if (r.ok)
+      {
+        pingResults[chosen.id] = r;
+        activeId = chosen.id;
+        await saveState();
+        updateIcon();
+        return;
+      }
     }
+  }
+  finally
+  {
+    autoSwitchRunning = false;
   }
 }
 
@@ -210,7 +235,9 @@ async function probeProxy(cfg)
   const testId = newId();
   pendingTests.set(testId, cfg);
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), pingTimeout);
+  // 0 means "no timeout": let the network settle on its own instead of
+  // aborting before the request has a chance to run.
+  const timer = pingTimeout > 0 ? setTimeout(() => ctrl.abort(), pingTimeout) : 0;
   const start = performance.now();
 
   try
@@ -231,14 +258,16 @@ async function probeProxy(cfg)
 }
 
 // ---- messages from popup ----
-browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+browser.runtime.onMessage.addListener((msg, sender, sendResponse) =>
+{
   handleMsg(msg)
     .then(sendResponse)
     .catch((e) => sendResponse({ ...snapshot(), ok: false, error: e.message || "error" }));
   return true;
 });
 
-async function handleMsg(msg) {
+async function handleMsg(msg)
+{
   switch (msg.cmd)
   {
     case "getState":
@@ -296,29 +325,28 @@ async function handleMsg(msg) {
       // end up on a working proxy (probe + switch). Firefox's proxy.onError is
       // unreliable for real proxy failures, so drive it from state changes too.
       if (proxyOn && autoChange) await maybeAutoSwitch();
-      scheduleAutoSwitch();
       return snapshot();
 
     case "setProxyOn":
       proxyOn = !!msg.on;
       await saveState();
       updateIcon();
-      if (proxyOn && autoChange) await maybeAutoSwitch();
-      scheduleAutoSwitch();
+      if (proxyOn && autoChange)
+		await maybeAutoSwitch();
       return snapshot();
 
     case "setAutoChangeOn":
       autoChange = !!msg.on;
       await saveState();
       updateIcon();
-      if (autoChange && proxyOn) await maybeAutoSwitch();
-      scheduleAutoSwitch();
+      if (autoChange && proxyOn)
+		await maybeAutoSwitch();
       return snapshot();
 
     case "setAutoChangeTimeout":
     {
       const ms = Number(msg.ms);
-      autoChangeTimeout = Number.isFinite(ms) && ms > 0 ? ms : 30000;
+      autoChangeTimeout = Number.isFinite(ms) && ms != null ? ms : 0;
       await saveState();
       updateIcon();
       return snapshot();
@@ -327,7 +355,7 @@ async function handleMsg(msg) {
     case "setPingTimeout":
     {
       const ms = Number(msg.ms);
-      pingTimeout = Number.isFinite(ms) && ms > 0 ? ms : 10000;
+      pingTimeout = Number.isFinite(ms) && ms != null ? ms : 0;
       await saveState();
       updateIcon();
       return snapshot();
@@ -361,10 +389,8 @@ async function handleMsg(msg) {
     case "testProxy":
     {
       const cfg = proxies.find((p) => p.id === msg.id);
-
       if (!cfg)
         return {ok: false, error: "not found"};
-      
       const result = await probeProxy(cfg);
       pingResults[msg.id] = result;
       return result;
@@ -374,10 +400,8 @@ async function handleMsg(msg) {
     {
       // test a raw {type,host,port} without adding it to the list
       const norm = normalizeCfg(msg.cfg);
-
       if (norm.error)
         return {ok: false, error: norm.error};
-      
       return probeProxy(norm.cfg);
     }
 
@@ -390,22 +414,17 @@ async function handleMsg(msg) {
         const norm = normalizeCfg(raw);
         const cfg = norm.cfg;
         const key = cfg.type + ":" + cfg.host + ":" + cfg.port;
-        
         if (norm.error || existing.has(key))
           continue;
-
         existing.add(key);
         const id = newId();
         proxies.push({ id, ...cfg });
-
         // Seed the cached ping so the popup shows it without re-probing.
         if (raw.ping && raw.ping.ok)
             pingResults[id] = {ok: true, ms: raw.ping.ms};
       }
-
       if (!activeId && proxies.length)
           activeId = proxies[0].id;
-
       await saveState();
       updateIcon();
       return snapshot();

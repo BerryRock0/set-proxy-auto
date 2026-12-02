@@ -1,6 +1,6 @@
-# packaged copies — regenerate from firefox/ and chrome/
+# packaged copies — regenerate with ./build.sh
+set-proxy-firefox.xpi
 set-proxy-firefox.zip
 set-proxy-chrome.zip
-web-ext-artifacts/*
-!web-ext-artifacts/655d07987bd4416b8779-1.5.xpi
+web-ext-artifacts/
 .env.signing

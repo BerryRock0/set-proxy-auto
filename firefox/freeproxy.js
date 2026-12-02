@@ -30,30 +30,33 @@ let scanStopped = false;
 function $(id) { return document.getElementById(id); }
 function send(msg) { return browser.runtime.sendMessage(msg); }
 
-function el(tag, cls, text) {
+function el(tag, cls, text)
+{
   const e = document.createElement(tag);
   if (cls) e.className = cls;
   if (text != null) e.textContent = text;
   return e;
 }
 
-function flag(cc) {
-  return cc
-    .toUpperCase()
-    .replace(/./g, (c) => String.fromCodePoint(127397 + c.charCodeAt(0)));
+function flag(cc)
+{
+  return cc.toUpperCase().replace(/./g, (c) => String.fromCodePoint(127397 + c.charCodeAt(0)));
 }
 
 /* map source protocol → extension type (socks4 unsupported) */
-function mapType(proto) {
+function mapType(proto)
+{
   proto = (proto || "").toLowerCase();
   if (proto === "socks5") return "socks";
   if (proto === "http" || proto === "https") return proto;
   return null;
 }
 
-function shuffle(arr) {
+function shuffle(arr)
+{
   const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
+  for (let i = a.length - 1; i > 0; i--)
+  {
     const j = Math.floor(Math.random() * (i + 1));
     [a[i], a[j]] = [a[j], a[i]];
   }
@@ -61,13 +64,17 @@ function shuffle(arr) {
 }
 
 /* iplocate txt: "socks5://1.2.3.4:1080" → { type, host, port } */
-function parseIpLocate(text) {
+function parseIpLocate(text)
+{
   const out = [];
-  for (const line of text.trim().split("\n")) {
+  for (const line of text.trim().split("\n"))
+  {
     const m = line.trim().match(/^(socks5|socks4|https?):\/\/(.+):(\d+)$/i);
-    if (!m) continue;
+    if (!m)
+		continue;
     const type = mapType(m[1]);
-    if (!type) continue;
+    if (!type)
+		continue;
     out.push({ type, host: m[2], port: m[3] });
   }
   return out;
@@ -75,16 +82,23 @@ function parseIpLocate(text) {
 
 /* ---- fetch helpers ---- */
 /* try each url in order, return the first non-empty body */
-async function fetchText(urls) {
+async function fetchText(urls)
+{
   let lastErr = new Error("no source");
-  for (const url of urls) {
-    try {
+  for (const url of urls)
+  {
+    try
+    {
       const resp = await fetch(url, { cache: "no-store" });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      if (!resp.ok)
+		throw new Error("HTTP " + resp.status);
       const text = await resp.text();
-      if (!text.trim()) throw new Error("empty response");
+      if (!text.trim())
+		throw new Error("empty response");
       return text;
-    } catch (e) {
+    }
+    catch (e)
+    {
       lastErr = e;
     }
   }
@@ -92,40 +106,53 @@ async function fetchText(urls) {
 }
 
 /* ---- load & render country list ---- */
-async function loadCountries() {
-  try {
+async function loadCountries()
+{
+  try
+  {
     const text = await fetchText(PROXIFLY_META);
     let meta;
-    try {
+    try
+    {
       meta = JSON.parse(text);
-    } catch (e) {
+    }
+    catch (e)
+    {
       throw new Error("source did not return JSON");
     }
-    const totals = (meta && meta.totals && meta.totals.countries) || null;
-    if (!totals) throw new Error("unexpected response");
 
+    const totals = (meta && meta.totals && meta.totals.countries) || null;
+    if (!totals)
+		throw new Error("unexpected response");
     countryMap = {};
-    for (const cc of Object.keys(totals)) {
+    for (const cc of Object.keys(totals))
+    {
       const n = totals[cc] || 0;
       if (!n) continue;
       countryMap[cc.toUpperCase()] = { count: n };
     }
     renderCountries();
-  } catch (e) {
+  }
+  catch (e)
+  {
     const d = el("div", "loading error", "Failed to load: " + (e.message || "error"));
     document.body.insertBefore(d, document.body.firstChild);
   }
 }
 
-function renderCountries() {
+function renderCountries()
+{
   const countries = Object.keys(countryMap).sort();
-  if (!countries.length) {
+  if (!countries.length)
+  {
     $("countryGrid").appendChild(el("div", "loading error", "No countries available."));
     return;
   }
   const grid = $("countryGrid");
   grid.innerHTML = "";
-  for (const cc of countries) {
+  const frag = document.createDocumentFragment();
+  for (const cc of countries)
+  {
     const btn = document.createElement("div");
     btn.className = "country";
     btn.append(
@@ -134,35 +161,33 @@ function renderCountries() {
       el("span", "count", String(countryMap[cc].count))
     );
     btn.onclick = () => selectCountry(cc);
-    grid.appendChild(btn);
+    frag.appendChild(btn);
   }
 
   const custom = document.createElement("div");
   custom.className = "country";
   custom.append(el("span", "flag", "✎"), el("span", "cc", "Custom"));
-  custom.onclick = () => {
+  custom.onclick = () =>
+  {
     $("countriesView").style.display = "none";
     $("customView").style.display = "";
     $("customInput").focus();
   };
-  grid.appendChild(custom);
+  frag.appendChild(custom);
+  grid.appendChild(frag);
 }
 
 /* ---- select country → fetch + test + add ---- */
 async function selectCountry(cc) {
-  /* 1. proxifly proxies for this country */
-  let proxiflyProxies = [];
-  try {
-    const text = await fetchText(PROXIFLY_COUNTRY.map((b) => b + cc + "/data.txt"));
-    proxiflyProxies = parseIpLocate(text);
-  } catch (e) { /* network error — try the second source anyway */ }
-
-  /* 2. iplocate proxies for this country */
-  let iplocateProxies = [];
-  try {
-    const text = await fetchText(IPLOCATE_BASE.map((b) => b + cc + "/proxies.txt"));
-    iplocateProxies = parseIpLocate(text);
-  } catch (e) { /* 404 or network — ignore */ }
+  /* Both sources are independent: fetch them in parallel instead of paying
+     their latencies one after the other. Each source still falls back through
+     its own mirror list. */
+  const [proxiflyRes, iplocateRes] = await Promise.allSettled([
+    fetchText(PROXIFLY_COUNTRY.map((b) => b + cc + "/data.txt")),
+    fetchText(IPLOCATE_BASE.map((b) => b + cc + "/proxies.txt")),
+  ]);
+  const proxiflyProxies = proxiflyRes.status === "fulfilled" ? parseIpLocate(proxiflyRes.value) : [];
+  const iplocateProxies = iplocateRes.status === "fulfilled" ? parseIpLocate(iplocateRes.value) : [];
 
   /* 3. combine + deduplicate */
   const seen = new Set();
@@ -184,7 +209,8 @@ async function selectCountry(cc) {
 }
 
 /* ---- shared test+add pipeline (country + custom) ---- */
-async function runTests(picked, label, country) {
+async function runTests(picked, label, country)
+{
   scanStopped = false;
   $("stopBtn").style.display = "";
   $("stopBtn").textContent = "Stop scan";
@@ -192,45 +218,48 @@ async function runTests(picked, label, country) {
   $("summary").innerHTML = "";
   $("progressFill").style.width = "0";
 
-  /* create test rows */
+  /* create test rows (built off-DOM, then inserted in one pass) */
   const list = $("testList");
   const rows = [];
-  for (const p of picked) {
+  const frag = document.createDocumentFragment();
+  for (const p of picked)
+  {
     const row = document.createElement("div");
     row.className = "test-row";
-    row.append(
-      el("span", "icon", "⏳"),
-      el("span", "type", p.type),
-      el("span", "addr", p.host + ":" + p.port),
-      el("span", "result testing", "...")
-    );
-    list.appendChild(row);
-    rows.push(row);
+    const icon = el("span", "icon", "⏳");
+    const result = el("span", "result testing", "...");
+    row.append(icon, el("span", "type", p.type), el("span", "addr", p.host + ":" + p.port), result);
+    frag.appendChild(row);
+    rows.push({ row, icon, result });
   }
+  list.appendChild(frag);
 
   /* test in batches of 20 to avoid connection pool exhaustion */
   let done = 0;
   const working = [];
   const CONCURRENCY = 20;
 
-  for (let i = 0; i < picked.length; i += CONCURRENCY) {
-    if (scanStopped) break;
+  for (let i = 0; i < picked.length; i += CONCURRENCY)
+  {
+	if (scanStopped)
+		break;
     const batch = picked.slice(i, i + CONCURRENCY);
     await Promise.all(
-      batch.map(async (p, batchIdx) => {
-        const row = rows[i + batchIdx];
+      batch.map(async (p, batchIdx) =>
+      {
+        const { icon, result } = rows[i + batchIdx];
         const r = await send({ cmd: "testProxyCfg", cfg: p });
         done++;
         $("progressFill").style.width = (done / picked.length * 100) + "%";
-
-        const icon = row.querySelector(".icon");
-        const result = row.querySelector(".result");
-        if (r.ok) {
+        if (r.ok)
+        {
           working.push({ ...p, ping: { ok: true, ms: r.ms } });
           icon.textContent = "✅";
           result.textContent = r.ms + " ms";
           result.className = "result ok";
-        } else {
+        }
+        else
+        {
           icon.textContent = "❌";
           result.textContent = r.error || "failed";
           result.className = "result bad";
@@ -240,37 +269,42 @@ async function runTests(picked, label, country) {
   }
 
   /* add working proxies to the list */
-  if (working.length) {
-    await send({
-      cmd: "addProxies",
-      cfgs: working.map((p) => ({ ...p, country: country || null })),
-    });
+  if (working.length)
+  {
+    await send({cmd: "addProxies", cfgs: working.map((p) => ({ ...p, country: country || null })), });
   }
 
   /* summary */
   const s = $("summary");
   s.textContent = "";
   const tested = done;
-  if (scanStopped) {
+  if (scanStopped)
+  {
     s.appendChild(el("div", "big", "Scan stopped."));
     s.appendChild(el("div", "sub", "Added " + working.length + " of " + tested + " tested to your list."));
-  } else if (working.length) {
+  }
+  else if (working.length)
+  {
     s.appendChild(el("div", "big ok-text",
       "Added " + working.length + " working prox" + (working.length === 1 ? "y" : "ies") + " to your list."));
     s.appendChild(el("div", "sub", "Tested " + tested + " from " + label));
-  } else {
+  }
+  else
+  {
     s.appendChild(el("div", "big error", "No working proxies found."));
     s.appendChild(el("div", "sub", "Tested " + tested + " from " + label));
   }
   $("stopBtn").style.display = "none";
 }
 
-$("stopBtn").onclick = () => {
+$("stopBtn").onclick = () =>
+{
   scanStopped = true;
   $("stopBtn").textContent = "Stopping...";
 };
 
-function showTestView(title) {
+function showTestView(title)
+{
   $("countriesView").style.display = "none";
   $("customView").style.display = "none";
   $("testView").style.display = "";
@@ -278,43 +312,55 @@ function showTestView(title) {
 }
 
 /* ---- back button ---- */
-$("backBtn").onclick = () => {
+$("backBtn").onclick = () =>
+{
   $("testView").style.display = "none";
   $("countriesView").style.display = "";
 };
 
-$("customBack").onclick = () => {
+$("customBack").onclick = () =>
+{
   $("customView").style.display = "none";
   $("countriesView").style.display = "";
 };
 
 /* parse custom input: accepts "ip:port", "proto://ip:port" */
-function parseCustom(text, fallbackType) {
+function parseCustom(text, fallbackType)
+{
   const out = [];
-  for (const line of text.split("\n")) {
+  for (const line of text.split("\n"))
+  {
     const t = line.trim();
-    if (!t) continue;
+    if (!t)
+		continue;
     let type = fallbackType, host, port;
     const m = t.match(/^(socks5|socks4|https?):\/\/(.+):(\d+)$/i);
-    if (m) {
+    if (m)
+    {
       type = mapType(m[1]) || fallbackType;
       host = m[2]; port = m[3];
-    } else {
+    }
+    else
+    {
       const m2 = t.match(/^(.+):(\d+)$/);
-      if (!m2) continue;
-      host = m2[1]; port = m2[2];
+      if (!m2)
+		continue;
+      host = m2[1];
+      port = m2[2];
     }
     out.push({ type, host, port });
   }
   return out;
 }
 
-$("customScan").onclick = async () => {
+$("customScan").onclick = async () =>
+{
   const text = $("customInput").value;
   const fallbackType = $("customType").value;
   const msg = $("customMsg");
   const proxies = parseCustom(text, fallbackType);
-  if (!proxies.length) {
+  if (!proxies.length)
+  {
     msg.textContent = "No valid proxies found. Use ip:port or proto://ip:port";
     msg.className = "msg error";
     return;
