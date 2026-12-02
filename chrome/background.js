@@ -18,7 +18,7 @@ let proxies = [];
 let activeId = null;
 let proxyOn = false;
 let autoChange = false;
-let autoChangeTimeout = 30000;
+let autoChangeTimeout = 0;
 let pingTimeout = 10000;
 // Hosts that must never go through a proxy.
 let bypass = [];
@@ -30,7 +30,7 @@ chrome.storage.local.get(["proxies", "activeId", "proxyOn", "autoChange", "autoC
   activeId = res.activeId || null;
   proxyOn = !!res.proxyOn;
   autoChange = !!res.autoChange;
-  autoChangeTimeout = Number(res.autoChangeTimeout) || 30000;
+  autoChangeTimeout = Number(res.autoChangeTimeout) || 0;
   pingTimeout = Number(res.pingTimeout) || 10000;
   bypass = Array.isArray(res.bypass) ? res.bypass.map(String) : [];
   updateIcon();
@@ -170,26 +170,36 @@ chrome.proxy.onProxyError.addListener((details) => {
 });
 
 // AutoChange: when the active proxy errors out, switch to another working one.
+// Proxy errors can arrive in bursts (one per failed request), so only one
+// search may run at a time rather than queueing a probe per error.
+let autoSwitching = false;
+
 async function maybeAutoSwitch() {
+  if (autoSwitching) return;
   if (!autoChange || !proxyOn) return;
   const active = activeProxy();
   if (!active) return;
 
-  const result = await runTest(active);
-  pingResults[active.id] = result;
-  if (result.ok) return;
+  autoSwitching = true;
+  try {
+    const result = await runTest(active);
+    pingResults[active.id] = result;
+    if (result.ok) return;
 
-  for (const chosen of proxies) {
-    if (chosen.id === active.id) continue;
-    const r = await runTest(chosen);
-    if (r.ok) {
-      pingResults[chosen.id] = r;
-      activeId = chosen.id;
-      await saveState();
-      updateIcon();
-      await applyProxy();
-      return;
+    for (const chosen of proxies) {
+      if (chosen.id === active.id) continue;
+      const r = await runTest(chosen);
+      if (r.ok) {
+        pingResults[chosen.id] = r;
+        activeId = chosen.id;
+        await saveState();
+        updateIcon();
+        await applyProxy();
+        return;
+      }
     }
+  } finally {
+    autoSwitching = false;
   }
 }
 
@@ -268,7 +278,7 @@ async function handleMsg(msg) {
       return snapshot();
 
     case "setAutoChangeTimeout":
-      autoChangeTimeout = Number(msg.ms) > 0 ? Number(msg.ms) : 30000;
+      autoChangeTimeout = Number(msg.ms) > 0 ? Number(msg.ms) : 0;
       await saveState();
       updateIcon();
       return snapshot();
@@ -322,8 +332,10 @@ async function handleMsg(msg) {
 
     case "cancelScan":
       // Queued probes check this before installing, so a cancel takes effect
-      // within one probe rather than after the whole scan.
-      scanCancelled = true;
+      // within one probe rather than after the whole scan. When nothing is
+      // queued there is nothing to cancel, so don't leave the flag latched
+      // (that would make later ad-hoc tests bail out too).
+      scanCancelled = queuedTests > 0;
       return { ok: true };
 
     case "addProxies": {
@@ -354,21 +366,32 @@ async function handleMsg(msg) {
 // ---- test runner ----
 // chrome.proxy.settings is global, so probes must run one at a time: install
 // the probe's proxy, fetch, then restore the user's real setting. Tests queue
-// so a scan is strictly serial. Unlike a plain chain, the queue restores the
-// real setting itself, and a cancel flag makes queued probes bail out
-// immediately instead of running to completion.
+// so a scan is strictly serial. Instead of restoring after every single probe
+// (two proxy writes per probe), the real setting is restored once the queue
+// drains, and a cancel flag makes queued probes bail out immediately.
 let testChain = Promise.resolve();
+let queuedTests = 0;
 let scanCancelled = false;
 
 const PROBE_URL = "https://www.gstatic.com/generate_204";
 
 function runTest(cfg) {
+  queuedTests++;
   const result = testChain.then(() => runTestInner(cfg));
-  testChain = result.then(
-    () => applyProxy(),
-    () => applyProxy()
-  );
+  testChain = result.then(finishTest, finishTest);
   return result;
+}
+
+async function finishTest() {
+  queuedTests--;
+  // Only put the user's own proxy back when no other probe is waiting; a
+  // queued probe would immediately overwrite it again.
+  if (queuedTests === 0) {
+    if (appliedKey === null) await applyProxy();
+    // The cancelled flag belongs to the scan that has now drained; clear it so
+    // it cannot leak into later ad-hoc tests.
+    scanCancelled = false;
+  }
 }
 
 async function runTestInner(cfg) {
@@ -377,11 +400,16 @@ async function runTestInner(cfg) {
 
   const install = await setProxySettings(cfg, []); // probes must not be bypassed (false positives)
   if (!install.ok) return { ok: false, error: install.error };
+  // The live browser setting no longer matches the user's desired key, so
+  // applyProxy() must do a real write when it runs again.
+  appliedKey = null;
   if (scanCancelled) return { ok: false, error: "cancelled" };
 
   const start = performance.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), pingTimeout);
+  // 0 means "no timeout": let the network settle on its own instead of
+  // aborting before the request has a chance to run.
+  const timer = pingTimeout > 0 ? setTimeout(() => ctrl.abort(), pingTimeout) : 0;
   try {
     const resp = await fetch(PROBE_URL, {
       cache: "no-store",

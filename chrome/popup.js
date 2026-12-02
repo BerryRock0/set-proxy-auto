@@ -1,9 +1,12 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-let state = { proxies: [], activeId: null, proxyOn: false, autoChange: false, autoChangeTimeout: 30000, pingTimeout: 10000, bypass: [], pingResults: {} };
+let state = { proxies: [], activeId: null, proxyOn: false, autoChange: false, autoChangeTimeout: 0, pingTimeout: 10000, bypass: [], pingResults: {} };
 // Ping cells for the currently rendered rows, keyed by proxy id.
 const pingEls = new Map();
+// Row elements for the currently rendered list, keyed by proxy id. Lets us
+// update the selected row without rebuilding the whole list.
+const proxyRows = new Map();
 
 function send(msg) {
   return chrome.runtime.sendMessage(msg);
@@ -17,10 +20,6 @@ function setMsg(el, text, kind) {
 
 function shortErr(e) {
   return e ? String(e).split(" ")[0] : "failed";
-}
-
-function activeProxy() {
-  return state.proxies.find((p) => p.id === state.activeId) || null;
 }
 
 // ---- add form ----
@@ -54,7 +53,7 @@ $("proxyToggle").onchange = async (e) => {
   const res = await send({ cmd: "setProxyOn", on: e.target.checked });
   state = res;
   // Probe only on explicit toggle, not on every render — a probe is a real
-  // network request with a 10s timeout.
+  // network request.
   if (state.proxyOn) {
     refreshActivePing();
     if (state.autoChange) runAutoChangeSearch();
@@ -63,12 +62,11 @@ $("proxyToggle").onchange = async (e) => {
   if (res.error) setMsg($("proxyMsg"), res.error, "bad");
 };
 
-// One auto-switch attempt is bounded by AUTOCHANGE_TIMEOUT; a timed-out probe
-// is treated as a failure so the search moves on instead of hanging forever.
-const AUTOCHANGE_TIMEOUT = 30000;
-
+// When an AutoChange timeout is configured, it bounds the whole search;
+// otherwise each probe relies on its own timeout in the background worker.
 function testWithTimeout(id, deadline) {
-  const ms = Math.max(0, deadline - Date.now());
+  if (!deadline) return send({ cmd: "testProxy", id });
+  const ms = deadline - Date.now();
   if (ms <= 0) return Promise.resolve({ ok: false, error: "timeout" });
   return Promise.race([
     send({ cmd: "testProxy", id }),
@@ -78,27 +76,29 @@ function testWithTimeout(id, deadline) {
 
 // Checks the active proxy and switches to the first working one.
 async function runAutoChangeSearch() {
-  if (!state.autoChange) return;
-  if (!state.proxyOn || !state.activeId) return setActivePing("");
+  if (!state.autoChange || !state.proxyOn || !state.activeId) {
+    return setActivePing("");
+  }
 
-  const deadline = Date.now() + (state.autoChangeTimeout || AUTOCHANGE_TIMEOUT);
-  const tP = await testWithTimeout(state.activeId, deadline);
-  if (tP.ok) return refreshActivePing();
+  const deadline = state.autoChangeTimeout > 0
+    ? Date.now() + state.autoChangeTimeout
+    : 0;
+
+  if ((await testWithTimeout(state.activeId, deadline)).ok) {
+    return refreshActivePing();
+  }
 
   setActivePing("searching for a working proxy...");
-  for (const chosen of state.proxies) {
-    const r = await testWithTimeout(chosen.id, deadline);
-    if (r.ok) {
-      state = await send({ cmd: "selectProxy", id: chosen.id });
-      render();
-      // Bring the newly selected proxy into view.
-      const rows = document.querySelectorAll("#list .proxy");
-      for (const row of rows) {
-        if (row.classList.contains("active")) row.scrollIntoView({ block: "nearest" });
-      }
-      if (state.proxyOn) refreshActivePing();
-      break;
-    }
+  for (const p of state.proxies) {
+    if (p.id === state.activeId) continue;
+    if (!(await testWithTimeout(p.id, deadline)).ok) continue;
+
+    state = await send({ cmd: "selectProxy", id: p.id });
+    highlightActiveRow();
+    const row = proxyRows.get(state.activeId);
+    if (row) row.scrollIntoView({ block: "nearest" });
+    if (state.proxyOn) refreshActivePing();
+    return;
   }
 }
 
@@ -112,7 +112,7 @@ $("autoChangeToggle").onchange = async (e) => {
 
 $("autoChangeTimeout").onchange = async (e) => {
   const ms = Number(e.target.value);
-  if (!Number.isFinite(ms) || ms <= 0) return;
+  if (!Number.isFinite(ms) || ms < 0) return;
   state = await send({ cmd: "setAutoChangeTimeout", ms });
 };
 
@@ -201,14 +201,26 @@ function showResult(el, r) {
   }
 }
 
+// Selecting a proxy only changes which row is active; update the existing
+// rows instead of throwing the whole list away and rebuilding it.
+function highlightActiveRow() {
+  for (const [id, row] of proxyRows) {
+    const active = id === state.activeId;
+    row.classList.toggle("active", active);
+    const radio = row.querySelector("input[type='radio']");
+    if (radio) radio.checked = active;
+  }
+}
+
 function render() {
   $("proxyToggle").checked = !!state.proxyOn;
   $("autoChangeToggle").checked = !!state.autoChange;
-  const timeoutEl = $("autoChangeTimeout");
-  if (timeoutEl) timeoutEl.value = String(state.autoChangeTimeout || 30000);
+  const autoTimeoutEl = $("autoChangeTimeout");
+  if (autoTimeoutEl) autoTimeoutEl.value = state.autoChangeTimeout ? String(state.autoChangeTimeout) : "";
   const pingTimeoutEl = $("pingTimeout");
   if (pingTimeoutEl) pingTimeoutEl.value = String(state.pingTimeout || 10000);
   pingEls.clear();
+  proxyRows.clear();
 
   const list = $("list");
   list.innerHTML = "";
@@ -221,9 +233,11 @@ function render() {
     return;
   }
 
+  const frag = document.createDocumentFragment();
   for (const p of state.proxies) {
     const div = document.createElement("div");
     div.className = "proxy" + (p.id === state.activeId ? " active" : "");
+    proxyRows.set(p.id, div);
 
     const radio = document.createElement("input");
     radio.type = "radio";
@@ -232,7 +246,7 @@ function render() {
     radio.onchange = async () => {
       const res = await send({ cmd: "selectProxy", id: p.id });
       state = res;
-      render();
+      highlightActiveRow();
       if (state.proxyOn) {
         refreshActivePing();
         if (state.autoChange) runAutoChangeSearch();
@@ -249,13 +263,13 @@ function render() {
     pingEls.set(p.id, ping);
     // No cache: latency/status indicators are shown only from fresh probes,
     // so they can never go stale or show false values.
-    ping.className = "ping";
     ping.textContent = "";
 
+    const label = labelFor(p);
     const addr = document.createElement("span");
     addr.className = "addr";
-    addr.textContent = labelFor(p);
-    addr.title = labelFor(p);
+    addr.textContent = label;
+    addr.title = label;
 
     const testBtn = document.createElement("button");
     testBtn.textContent = "Test";
@@ -279,8 +293,9 @@ function render() {
     };
 
     div.append(radio, type, addr, ping, testBtn, delBtn);
-    list.appendChild(div);
+    frag.appendChild(div);
   }
+  list.appendChild(frag);
 }
 
 // ---- test all ----

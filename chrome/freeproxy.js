@@ -124,8 +124,9 @@ function renderCountries() {
   const countries = Object.keys(countryMap).sort();
   const grid = $("countryGrid");
   grid.innerHTML = "";
+  const frag = document.createDocumentFragment();
   if (!countries.length) {
-    grid.appendChild(el("div", "loading error", "No countries available."));
+    frag.appendChild(el("div", "loading error", "No countries available."));
   }
   for (const cc of countries) {
     const btn = document.createElement("div");
@@ -133,13 +134,19 @@ function renderCountries() {
     const flagImg = el("img", "flag");
     flagImg.src = `https://flagcdn.com/h20/${cc.toLowerCase()}.png`;
     flagImg.alt = cc;
+    // Flags are decorative and numerous: defer off-screen loads and give the
+    // browser explicit dimensions so it doesn't re-layout the grid as they land.
+    flagImg.loading = "lazy";
+    flagImg.decoding = "async";
+    flagImg.width = 24;
+    flagImg.height = 16;
     btn.append(
       flagImg,
       el("span", "cc", cc),
       el("span", "count", String(countryMap[cc].count))
     );
     btn.onclick = () => selectCountry(cc);
-    grid.appendChild(btn);
+    frag.appendChild(btn);
   }
 
   const custom = document.createElement("div");
@@ -150,24 +157,21 @@ function renderCountries() {
     $("customView").style.display = "";
     $("customInput").focus();
   };
-  grid.appendChild(custom);
+  frag.appendChild(custom);
+  grid.appendChild(frag);
 }
 
 /* ---- select country → fetch + test + add ---- */
 async function selectCountry(cc) {
-  /* 1. proxifly proxies for this country */
-  let proxiflyProxies = [];
-  try {
-    const text = await fetchText(PROXIFLY_COUNTRY.map((b) => b + cc + "/data.txt"));
-    proxiflyProxies = parseIpLocate(text);
-  } catch (e) { /* network error — try the second source anyway */ }
-
-  /* 2. iplocate proxies for this country */
-  let iplocateProxies = [];
-  try {
-    const text = await fetchText(IPLOCATE_BASE.map((b) => b + cc + "/proxies.txt"));
-    iplocateProxies = parseIpLocate(text);
-  } catch (e) { /* 404 or network — ignore */ }
+  /* Both sources are independent: fetch them in parallel instead of paying
+     their latencies one after the other. Each source still falls back through
+     its own mirror list. */
+  const [proxiflyRes, iplocateRes] = await Promise.allSettled([
+    fetchText(PROXIFLY_COUNTRY.map((b) => b + cc + "/data.txt")),
+    fetchText(IPLOCATE_BASE.map((b) => b + cc + "/proxies.txt")),
+  ]);
+  const proxiflyProxies = proxiflyRes.status === "fulfilled" ? parseIpLocate(proxiflyRes.value) : [];
+  const iplocateProxies = iplocateRes.status === "fulfilled" ? parseIpLocate(iplocateRes.value) : [];
 
   /* 3. combine + deduplicate */
   const seen = new Set();
@@ -207,21 +211,25 @@ async function runTests(picked, label, country) {
   $("summary").innerHTML = "";
   $("progressFill").style.width = "0";
 
-  /* create test rows */
+  /* create test rows (built off-DOM, then inserted in one pass) */
   const list = $("testList");
   const rows = [];
+  const frag = document.createDocumentFragment();
   for (const p of picked) {
     const row = document.createElement("div");
     row.className = "test-row";
+    const icon = el("span", "icon", "⏳");
+    const result = el("span", "result testing", "...");
     row.append(
-      el("span", "icon", "⏳"),
+      icon,
       el("span", "type", p.type),
       el("span", "addr", p.host + ":" + p.port),
-      el("span", "result testing", "...")
+      result
     );
-    list.appendChild(row);
-    rows.push(row);
+    frag.appendChild(row);
+    rows.push({ row, icon, result });
   }
+  list.appendChild(frag);
 
   let done = 0;
   const working = [];
@@ -231,13 +239,11 @@ async function runTests(picked, label, country) {
     const batch = picked.slice(i, i + CONCURRENCY);
     await Promise.all(
       batch.map(async (p, batchIdx) => {
-        const row = rows[i + batchIdx];
+        const { row, icon, result } = rows[i + batchIdx];
         const r = await send({ cmd: "testProxyCfg", cfg: p });
         done++;
         $("progressFill").style.width = (done / picked.length * 100) + "%";
 
-        const icon = row.querySelector(".icon");
-        const result = row.querySelector(".result");
         if (r.ok) {
           working.push({ ...p, ping: { ok: true, ms: r.ms } });
           icon.textContent = "✅";
