@@ -3,11 +3,6 @@
 Browser proxy switcher. Manage a list of SOCKS5 / HTTP / HTTPS proxies, pick
 one, and toggle routing through it.
 
-<div align="center">
-  <img src="389056.png" alt="set-proxy screenshot 1" style="display:inline-block; max-width:45%; margin:0 10px;">
-  <img src="389059.png" alt="set-proxy screenshot 2" style="display:inline-block; max-width:45%; margin:0 10px;">
-</div>
-
 ## Layout
 
 | Path              | What it is                                            |
