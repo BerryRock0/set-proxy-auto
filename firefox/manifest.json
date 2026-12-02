@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "name": "Set Proxy",
+  "name": "Set Proxy Plus",
   "description": "Add multiple proxies (SOCKS5/HTTP/HTTPS), select one, switch ON/OFF.",
   "version": "1.5",
   "permissions": [
@@ -20,7 +20,7 @@
   },
   "browser_action": {
     "default_popup": "popup.html",
-    "default_title": "Set Proxy",
+    "default_title": "Set Proxy Plus",
     "default_icon": {
       "16": "icons/icon-off-16.png",
       "32": "icons/icon-off-32.png"
@@ -28,7 +28,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "set-proxy@local.ext",
+      "id": "set-proxy-auto@berryrock0.github.io",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": ["none"]

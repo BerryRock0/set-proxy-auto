@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Set Proxy",
+  "name": "Set Proxy Plus",
   "description": "Add multiple proxies (SOCKS5/HTTP/HTTPS), select one, switch ON/OFF.",
   "version": "1.5",
   "permissions": [
@@ -22,7 +22,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Set Proxy",
+    "default_title": "Set Proxy Plus",
     "default_icon": {
       "16": "icons/icon-off-16.png",
       "32": "icons/icon-off-32.png"
